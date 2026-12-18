@@ -168,11 +168,9 @@ worker.join();
 session.cancel_active_request();
 ```
 
-Inside the provider implementation, `cancel_active_request()` calls `client_->stop()` on the underlying `httplib::Client`, immediately terminating pending TCP socket reads or writes.
+Inside the provider implementation, `cancel_active_request()` calls `client_->stop()` on the underlying `httplib::Client`. That is a best-effort extra: on Windows `shutdown()` wakes neither a blocked `select()` nor a blocking `recv()`/`send()`. What ends a request reliably on every platform is the cancellation flag passed to the provider, which arn-core hands to httplib as `Request::interrupt`. With it, connecting, name lookup, the TLS handshake and every read and write (TLS records included) wait in 50 ms slices that check the flag, so a cancelled request ends within about one slice (see `third_party/cpp-httplib/README.md`).
 
 **Recommended: `std::stop_token`.** `AgentSession::send(text, callbacks, stop_token)` and `AgentRuntime::execute(..., stop_token)` cancel promptly on every platform: a stop request sets the flag and calls `cancel_active_request()`. They report `ErrorCode::canceled`; see [errors.md](errors.md#4-cancellation).
-
-**Flag versus `cancel_active_request()`.** The cancel flag is checked before and after every socket wait, so it takes effect at the next received chunk. On Linux and macOS a read on a silent connection is a single wait. Only `cancel_active_request()` wakes it; with the flag alone, it ends when data arrives or the read timeout (90 s) expires. Windows waits are sliced into 50 ms steps, so there the flag alone also ends a silent wait. For prompt cancellation on every platform, set the flag and call `cancel_active_request()`; `AgentSession::cancel_active_request()` does both. See `third_party/cpp-httplib/README.md`.
 
 ---
 
