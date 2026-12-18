@@ -19,15 +19,26 @@ struct AgentConfig {
     /// Default: 12.
     int max_tool_rounds{12};
 
-    /// Maximum number of messages kept in provider conversation history before
-    /// older turns are trimmed. Default: 40.
+    /// Retention limit of the stored history, in conversation messages
+    /// (the system instruction is not counted). Default: 40.
     std::size_t max_history_entries{40};
+
+    /// Sampling settings; unset uses the provider's defaults.
+    std::optional<GenerationSettings> generation;
+
+    /// Token budget for each request (Stage 4, see context.md).
+    ContextConfig context;
+
+    /// Which tool calls run, need confirmation or are refused (Stage 5, see tool-safety.md).
+    /// Unset: ToolPolicy::compatible().
+    std::optional<ToolPolicy> tool_policy;
 };
 ```
 
 ### Configuration Best Practices
 - **`max_tool_rounds`**: Guards against recursive or runaway tool loops where a model repeatedly calls tools without reaching a conclusion. If this threshold is exceeded, `prompt()` returns `ApiResult{ .ok = false, .message = "Stopped after too many tool calls." }`.
-- **`max_history_entries`**: Constrains memory and token consumption. Before starting a turn, `AgentSession` automatically commands the provider to prune older conversation turns while keeping the initial system instruction and recent context intact.
+- **`max_history_entries`**: Constrains memory. Before starting a turn, `AgentSession` removes whole oldest turns from the stored history until at most this many messages remain. The system instruction is kept separately and is not counted.
+- **`context`**: Decides what each request contains: the system instruction, the tools and the newest whole turns that fit `max_context_tokens` (or the model's reported window). When even the current turn does not fit, the prompt fails with `context_overflow`. The stored history is not changed by this selection. See [context.md](context.md).
 
 ---
 
@@ -196,6 +207,28 @@ std::cout << "Recorded history turns: " << history_count << '\n';
 session.reset_session();
 std::cout << "History turns after reset: " << session.session_entries() << '\n'; // 0
 ```
+
+With the built-in providers the session owns the history:
+
+- `history()` returns a copy as provider-neutral `ChatMessage`s, without the system instruction.
+- A failed or cancelled prompt leaves the history unchanged.
+- Switching providers keeps the history.
+
+See [chat-model.md](chat-model.md#4-agentsession-and-history).
+
+### Saving and Restoring Conversations
+
+```cpp
+arn::core::JsonFileConversationStore store(app_dir / "conversations");
+auto saved = session.save_conversation(store, "support-42");       // no API key is ever written
+auto restored = session.restore_conversation(store, "support-42"); // all or nothing; runs no tool
+```
+
+- **`export_conversation(id)` / `import_conversation(conversation)`** do the same in memory.
+- **No lock during I/O:** the session copies or swaps its state under its lock, and disk I/O runs without any session lock held.
+- **Failed restore:** a missing, corrupted or unsupported file leaves the session exactly as it was.
+
+See [persistence.md](persistence.md).
 
 ---
 

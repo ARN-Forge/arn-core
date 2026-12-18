@@ -1,5 +1,7 @@
 # Tool System
 
+> **Stage 5:** tools declare permissions (`ToolDefinition::permissions`), the application decides with a `ToolPolicy`, and every call goes through one pipeline: argument and schema validation, policy, confirmation bound to the exact call, cancellation. See [tool-safety.md](tool-safety.md). The sections below describe the basic interfaces.
+
 ARN Core provides a clean, schema-driven tool calling subsystem. Tools allow language models to inspect external state, run calculations, and interact with outside APIs and local subsystems.
 
 **Headers**:

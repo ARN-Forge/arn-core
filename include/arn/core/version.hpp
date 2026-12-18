@@ -36,4 +36,13 @@ inline constexpr std::string_view version_string = ARN_CORE_VERSION_STRING;
     return version_string;
 }
 
+/**
+ * @brief Whether this ARN Core build can reach https:// endpoints.
+ *
+ * False when the library was configured with `ARN_CORE_WITH_TLS=OFF`. Providers
+ * in such a build reject https:// endpoints with a descriptive error instead of
+ * sending anything over plain HTTP.
+ */
+[[nodiscard]] bool tls_supported() noexcept;
+
 } // namespace arn::core

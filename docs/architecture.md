@@ -99,18 +99,66 @@ sequenceDiagram
 
 ### Subsystem 1: Agent Layer (`AgentSession`)
 - **Header**: [`include/arn/core/agent/agent_session.hpp`](../include/arn/core/agent/agent_session.hpp)
-- The high-level orchestrator. Holds the active configuration (`AgentConfig`), the tool registry (`ToolRegistry`), the confirmation callback, and the active provider reference.
-- Serializes method invocations using an internal mutex while exposing lock-free request cancellation via `active_provider_`.
+- The high-level orchestrator. Holds the active configuration (`AgentConfig`), the tool registry (`ToolRegistry`), the confirmation callback, the active provider reference, and the **conversation history** (`std::vector<ChatMessage>`) for stateless providers.
+- Each turn sends the complete history through `IChatModel`, appends the assistant message, runs tools, and appends their results. A failed or cancelled prompt rolls the history back to its state before the prompt.
+- Uses a short state lock for settings and a separate turn lock that serializes turns (and with them the history), while exposing lock-free request cancellation via `active_provider_`.
+- **Stored history vs. request context (Stage 4):**
+  - `max_history_entries` is the retention limit of the stored history;
+  - `ContextBuilder` chooses, per request, the newest whole turns that fit the token budget (`AgentConfig::context`);
+  - the history is saved and restored through `IConversationStore`, with disk I/O outside every session lock.
 
-### Subsystem 2: Provider Layer (`IModelProvider`)
-- **Header**: [`include/arn/core/provider/model_provider.hpp`](../include/arn/core/provider/model_provider.hpp)
-- Encapsulates provider-specific JSON schemas, authentication headers, and multi-turn state (`contents_` for Gemini, `messages_` for DeepSeek and OpenRouter).
+### Subsystem 1a: Context and Persistence (`ContextManager`, `ContextBuilder`, `IConversationStore`)
+- **Headers**: [`context/context_manager.hpp`](../include/arn/core/context/context_manager.hpp), [`context/token_estimator.hpp`](../include/arn/core/context/token_estimator.hpp), [`persistence/conversation_store.hpp`](../include/arn/core/persistence/conversation_store.hpp)
+- **`ContextManager::select()`** is a pure function of the configuration, the system instruction, the tools and the history. It returns the first message of the suffix to send, or `context_overflow`. It never mutates the history and never repairs it.
+- **`ContextBuilder::build()`** wraps the selection in a `ChatRequest`. The request holds spans into the history, so messages are not copied.
+- **`ITokenEstimator`** is pluggable. The default `HeuristicTokenEstimator` is a documented, conservative estimate; there is no tokenizer dependency.
+- **`JsonFileConversationStore`** writes one versioned JSON file per conversation:
+  - writes are atomic (temporary file, flush, rename);
+  - IDs are validated, so they cannot escape the directory;
+  - loading is fully validated.
+
+  Credentials are not part of the stored model. See [context.md](context.md) and [persistence.md](persistence.md).
+
+### Subsystem 2: Model and Provider Layer (`IChatModel`, `ChatModelProvider`)
+- **Headers**: [`model/chat_model.hpp`](../include/arn/core/model/chat_model.hpp) (provider-neutral `ChatMessage`, `ChatRequest`, `ChatResponse`, `IChatModel`), [`provider/chat_model_provider.hpp`](../include/arn/core/provider/chat_model_provider.hpp), [`provider/model_provider.hpp`](../include/arn/core/provider/model_provider.hpp) (older `IModelProvider`).
+- Providers are **stateless translators**: each implements `ChatModelProvider::complete()`, mapping a neutral request to its wire format and the answer back. They hold no conversation, only their HTTP client, configuration and model catalog.
+- The older stateful `IModelProvider` API (`start_turn`, `continue_turn`, ...) is a compatibility adapter in `ChatModelProvider`. See [chat-model.md](chat-model.md).
 - Standard implementations:
   - `GeminiProvider`: Google Gemini REST API (`streamGenerateContent`).
   - `DeepSeekProvider`: DeepSeek OpenAI-compatible chat API.
   - `OpenRouterProvider`: OpenRouter gateway supporting hundreds of LLMs with automatic tool capability detection.
 
-### Subsystem 3: Tool Layer (`ToolRegistry` & `ITool`)
+### Subsystem 2a: Providers, Routing and Resources (Stage 6)
+- **Headers:** [`routing/provider_registry.hpp`](../include/arn/core/routing/provider_registry.hpp), [`routing/model_router.hpp`](../include/arn/core/routing/model_router.hpp), [`system/resource_probe.hpp`](../include/arn/core/system/resource_probe.hpp)
+- **`ProviderRegistry`:**
+  - registers any `IChatModel` under a stable ID, together with the models declared for it (`ModelInfo`: every unknown field optional);
+  - keeps API keys private and adds them per provider in `chat()`;
+  - has no built-in catalog;
+  - contacts the network only in an explicit `refresh_models()`.
+- **`ModelRouter`** ranks models by a `RoutingPolicy`:
+  - preferred model, fallbacks and provider priority;
+  - local, cloud or any;
+  - required capabilities and minimum context window;
+  - optional resource check.
+- **`RoutedChatModel`** is a `ChatModelProvider`, so AgentSession uses it unchanged.
+  - It reuses the providers' own HTTP code and keeps streaming, `Usage`, `FinishReason`, `ProviderData` and cancellation.
+  - It falls back only after transient or availability errors, and never after cancellation or streamed output.
+- **`probe_system_resources()`** reports RAM, CPUs and GPUs on request, without threads. `assess_local_model()` gives a rough fit verdict.
+- See [routing.md](routing.md) and [resource-probe.md](resource-probe.md).
+
+### Subsystem 3: Tool Layer (`ToolRegistry`, `ITool`, `ToolPolicy`, `execute_tool_call`)
+- **Stage 5:** tools declare `ToolPermissions` (read, write, execute, network, external effects). The application's trusted `ToolPolicy` decides allow, ask or deny.
+- `execute_tool_call()` is the single execution path for AgentSession and AgentRuntime:
+  1. arguments and schema;
+  2. lookup;
+  3. policy;
+  4. confirmation bound to the exact call;
+  5. cancellation;
+  6. execution;
+  7. a structured outcome.
+
+  Calls are never retried. This is a policy mechanism, not a sandbox. See [tool-safety.md](tool-safety.md).
+- Coding-specific parts (standard agents, the four-stage orchestrator) live in the optional coding module. See [coding-module.md](coding-module.md).
 - **Headers**: [`include/arn/core/tool/tool.hpp`](../include/arn/core/tool/tool.hpp), [`include/arn/core/tool/tool_registry.hpp`](../include/arn/core/tool/tool_registry.hpp)
 - `ITool` defines a tool's contract: name, description, JSON Schema for parameters, confirmation requirement, and `execute()` method.
 - `ToolRegistry` aggregates tools, produces model-ready JSON declarations via `definitions_json()`, and safely dispatches execution requests by name.
@@ -132,7 +180,7 @@ sequenceDiagram
 
 | Object | Ownership / Lifetime | Thread-Safety Guarantees |
 |---|---|---|
-| `AgentSession` | Movable, non-copyable. Owned by host application. | Method calls are serialized internally via mutex. `cancel_active_request()` is safe to invoke concurrently from any thread. |
+| `AgentSession` | Movable, non-copyable. Owned by host application. | Settings getters/setters use a short internal lock and never wait for an in-flight prompt (changes apply to the next prompt). Calls that touch provider state (`prompt`, `reset_session`, `session_entries`, `model_capabilities`, `set_provider`, `configure_provider`) are serialized per session. `cancel_active_request()` is safe to invoke concurrently from any thread. |
 | `ToolRegistry` | Shared via `std::shared_ptr<const ToolRegistry>`. | Immutable once attached to a session during prompt execution. Thread-safe for concurrent read access across sessions. |
 | `ITool` | Stored as `std::shared_ptr<ITool>` in `ToolRegistry`. | `execute()` must be re-entrant if shared among concurrent sessions. |
 | `IModelProvider` | May be owned by `AgentSession` or passed as non-owning pointer. | Single-session usage recommended. Mutex-protected within session turns. |

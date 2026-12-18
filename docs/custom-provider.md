@@ -6,12 +6,16 @@ This guide explains how to implement a custom model provider in **ARN Core** (`a
 
 ## 1. When to Implement a Custom Provider
 
-ARN Core includes built-in providers for Google Gemini, DeepSeek, and OpenRouter. You should implement a custom provider when:
+ARN Core includes built-in providers for Google Gemini, DeepSeek, OpenRouter and OmniRoute. For a local server that speaks the OpenAI-compatible API (Ollama, llama.cpp's `llama-server`, vLLM), use the built-in `LocalInferenceProvider` instead of writing your own; see [local-inference.md](local-inference.md).
+
+You should implement a custom provider when:
 - **Local Inference**: You run local models using Ollama (`http://localhost:11434`), llama.cpp server, or vLLM.
 - **Enterprise Gateways**: Your organization routes LLM requests through a custom proxy with bespoke headers, encryption, or auditing.
 - **Deterministic Mocking**: You want fast, fully offline automated tests without external network dependencies.
 
 ---
+
+> **Recommended since Stage 3:** derive from `arn::core::ChatModelProvider` and implement one stateless method, `complete()`. You get the stateless `IChatModel::chat()` API, session-owned history in `AgentSession`, and the older API below for free. See [chat-model.md](chat-model.md#5-implementing-a-provider). The `IModelProvider` interface described here remains supported.
 
 ## 2. The `IModelProvider` Interface
 
@@ -100,6 +104,12 @@ public:
 
     std::string_view name() const noexcept override {
         return "Ollama";
+    }
+
+    // A local server needs no key. Without this override AgentSession and
+    // AgentRuntime refuse to run with an empty key (the default is true).
+    bool requires_api_key() const noexcept override {
+        return false;
     }
 
     std::string preferred_model(const std::vector<std::string>& models) const override {

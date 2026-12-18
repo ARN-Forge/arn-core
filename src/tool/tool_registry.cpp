@@ -1,15 +1,37 @@
 #include "arn/core/tool/tool_registry.hpp"
 
+#include "arn/core/tool/tool_schema.hpp"
+
 namespace arn::core {
 
 bool ToolRegistry::register_tool(std::shared_ptr<ITool> tool) {
+    return add_tool(std::move(tool)).has_value();
+}
+
+Result<void> ToolRegistry::add_tool(std::shared_ptr<ITool> tool) {
     if (!tool)
-        return false;
-    const auto& name = tool->definition().name;
-    if (name.empty() || tools_.contains(name))
-        return false;
+        return fail(ErrorCode::invalid_argument, "Cannot register a null tool.");
+    const auto& definition = tool->definition();
+    const auto& name = definition.name;
+    if (name.empty())
+        return fail(ErrorCode::invalid_argument, "Cannot register a tool with an empty name.");
+    if (tools_.contains(name))
+        return fail(ErrorCode::invalid_argument, "A tool named '" + name + "' is already registered.");
+    // Fail closed: a schema with constraints the validator cannot enforce
+    // would otherwise be accepted while silently not checking them.
+    if (auto schema = validate_tool_schema(definition.parameter_schema); !schema)
+        return fail(ErrorCode::invalid_argument, "Tool '" + name + "': " + schema.error().message);
     tools_.emplace(name, std::move(tool));
-    return true;
+    rebuild_definitions();
+    return {};
+}
+
+void ToolRegistry::rebuild_definitions() {
+    std::vector<ToolDefinition> definitions;
+    definitions.reserve(tools_.size());
+    for (const auto& [name, tool] : tools_)
+        definitions.push_back(tool->definition());
+    definitions_ = std::move(definitions);
 }
 
 bool ToolRegistry::unregister_tool(std::string_view name) {
@@ -17,6 +39,7 @@ bool ToolRegistry::unregister_tool(std::string_view name) {
     if (it == tools_.end())
         return false;
     tools_.erase(it);
+    rebuild_definitions();
     return true;
 }
 
@@ -69,6 +92,7 @@ bool ToolRegistry::empty() const noexcept {
 
 void ToolRegistry::clear() {
     tools_.clear();
+    definitions_.clear();
 }
 
 } // namespace arn::core

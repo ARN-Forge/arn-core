@@ -77,6 +77,8 @@ const arn::core::ToolDefinition& FileReadTool::definition() const noexcept {
 
 ### Step 3: Configure Confirmation Requirements
 
+> **Stage 5:** declare the tool's effects in `ToolDefinition::permissions` (here: `.permissions = arn::core::ToolPermission::read`). The application's `ToolPolicy` then decides whether a call runs, needs confirmation or is refused, and the tool no longer has to ask by itself. See [tool-safety.md](tool-safety.md).
+
 If a tool only reads information, it usually does not require confirmation:
 
 ```cpp

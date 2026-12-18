@@ -6,10 +6,12 @@
 #pragma once
 
 #include <functional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <nlohmann/json.hpp>
+#include "arn/core/tool/tool_permissions.hpp"
 
 namespace arn::core {
 
@@ -28,10 +30,21 @@ struct ConfirmationRequest {
     std::string summary;
     /// Indicates whether the action modifies persistent state or resources.
     bool changes_state{false};
-    /// Compatibility alias indicating filesystem modification.
+    /// Deprecated, coding-specific compatibility alias: always set together with
+    /// changes_state. Use changes_state and `permissions` instead.
     bool changes_files{false};
     /// Optional structured preview data (e.g. diffs or command lines).
     nlohmann::json preview;
+    /// Effective permissions of the tool (Stage 5). Set by the tool executor;
+    /// empty in requests a tool builds itself.
+    ToolPermissions permissions;
+    /// ID of the model's tool call this request is about (Stage 5); empty in
+    /// requests a tool builds itself.
+    std::string call_id;
+    /// Stop token of the running prompt (Stage 5). A handler that waits for a
+    /// person should stop waiting (and return false) when it is triggered, for
+    /// example with ConfirmationGate::wait(emit, timeout, stop_token).
+    std::stop_token stop_token;
 
     ConfirmationRequest() = default;
 

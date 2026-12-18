@@ -73,6 +73,17 @@ public:
     [[nodiscard]] AgentResult execute(const AgentContext& context,
                                       const StreamCallbacks& callbacks = {},
                                       const ConfirmationFn& confirm = {}) override;
+    /**
+     * @brief execute() that can be cancelled through a std::stop_token.
+     *
+     * A stop request has the same effect as cancel_active_request(): the run ends
+     * with AgentStatus::cancelled, promptly also while the server is silent.
+     * Tools observe it through ToolContext::stop_token (and cancel_requested).
+     */
+    [[nodiscard]] AgentResult execute(const AgentContext& context,
+                                      const StreamCallbacks& callbacks,
+                                      const ConfirmationFn& confirm,
+                                      std::stop_token stop);
     /// No-op when idle; forwards to the active AgentSession and its cancellation flag.
     void cancel_active_request() override;
 private:

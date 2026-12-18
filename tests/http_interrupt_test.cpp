@@ -10,8 +10,12 @@
 
 #include "arn/core/net/http_client.hpp"
 
+// TLS cases run only when ARN Core is built with ARN_CORE_WITH_TLS=ON; an
+// HTTP-only build still runs every plain-TCP case.
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 #include <openssl/evp.h>
 #include <openssl/x509.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -122,6 +126,7 @@ private:
     bool open_ = false;
 };
 
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 // Self-signed EC certificate for 127.0.0.1, created once per process.
 class TlsIdentity {
 public:
@@ -162,6 +167,7 @@ const TlsIdentity& identity() {
     static const TlsIdentity id;
     return id;
 }
+#endif // CPPHTTPLIB_OPENSSL_SUPPORT
 
 // Local HTTP(S) server with the routes the tests need:
 //   /silent  accepts the request and never answers
@@ -172,9 +178,14 @@ const TlsIdentity& identity() {
 class TestServer {
 public:
     explicit TestServer(bool tls) : tls_(tls) {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
         if (tls)
             server_ = std::make_unique<httplib::SSLServer>(identity().cert(), identity().key());
         else
+#else
+        if (tls)
+            throw std::logic_error("TLS test server requested in an HTTP-only build");
+#endif
             server_ = std::make_unique<httplib::Server>();
         if (!server_->is_valid()) throw std::runtime_error("test server is not valid");
         server_->new_task_queue = [] { return new httplib::ThreadPool(32); };
@@ -311,7 +322,9 @@ std::unique_ptr<httplib::Client> make_client(const std::string& url,
                                              time_t connect_timeout_s = long_timeout_s) {
     auto client = std::make_unique<httplib::Client>(url);
     if (!client->is_valid()) throw std::runtime_error("invalid client URL " + url);
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
     client->enable_server_certificate_verification(false);
+#endif
     client->set_connection_timeout(connect_timeout_s, 0);
     client->set_read_timeout(read_timeout_s, 0);
     client->set_keep_alive(true);
@@ -462,6 +475,7 @@ void connect_wait_windows() {
 #endif
 
 // 7: the server accepts TCP but never answers the TLS ClientHello.
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 // With sliced waits the handshake wait notices the token. Without them
 // (patch level 1 on POSIX) the handshake runs under httplib's socket mutex, so
 // stop() cannot reach it and the wait ends at the connection timeout (2 s
@@ -492,6 +506,7 @@ void during_tls_handshake() {
     }
     check(stopper.wait_for(5s) == std::future_status::ready, name + ": stop() did not return");
 }
+#endif // CPPHTTPLIB_OPENSSL_SUPPORT
 
 // 8: the token is set while the request thread is between two waits (inside a
 // callback). The next wait must see it, without stop(), on every platform.
@@ -618,8 +633,13 @@ void token_isolation() {
     check(rb && rb->status == 200, name + ": B: " + error_text(rb));
     check(a.load() && !b.load(), name + ": httplib changed a token");
 
-    // Two clients at once: cancelling A leaves B's stream intact.
+    // Two clients at once: cancelling A leaves B's stream intact. B uses TLS
+    // when the build has it, so the two clients also differ in transport.
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
     TestServer other(true);
+#else
+    TestServer other(false);
+#endif
     auto client_a = make_client(server.url());
     auto client_b = make_client(other.url());
     std::atomic<bool> token_a{false};
@@ -784,8 +804,14 @@ int main() {
         std::_Exit(4);
     }).detach();
 
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    constexpr bool transports[] = {false, true};
+#else
+    constexpr bool transports[] = {false}; // HTTP-only build: TCP cases only
+    std::cout << "TLS cases skipped: ARN Core built with ARN_CORE_WITH_TLS=OFF\n";
+#endif
     try {
-        for (const bool tls : {false, true}) {
+        for (const bool tls : transports) {
             for (const bool mid : {false, true}) {
                 if (sliced_waits) blocked_wait(tls, mid, false);
                 blocked_wait(tls, mid, true);
@@ -804,7 +830,9 @@ int main() {
 #ifdef _WIN32
         connect_wait_windows();
 #endif
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
         during_tls_handshake();
+#endif
         token_isolation();
         no_token();
     } catch (const std::exception& error) {

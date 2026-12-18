@@ -37,7 +37,16 @@ Comprehensive developer guides are available in the [`docs/`](docs/) directory:
 - [**Human-in-the-Loop Confirmations**](docs/confirmations.md) — `ConfirmationRequest`, CLI prompts, and asynchronous `ConfirmationGate`.
 - [**Streaming & Cancellation**](docs/streaming-and-cancellation.md) — Token streaming via `SseDecoder`, network retries, and non-blocking aborts.
 - [**Writing a Custom Tool**](docs/custom-tool.md) — Step-by-step tutorial for domain-specific tools.
-- [**Writing a Custom Provider**](docs/custom-provider.md) — Step-by-step guide for local runtimes (Ollama, llama.cpp, vLLM).
+- [**Messages & Stateless Chat Model**](docs/chat-model.md) — provider-neutral `ChatMessage`, `IChatModel::chat()`, `ChatModelProvider`, session-owned history, migration from `start_turn`.
+- [**Errors, Retries & Cancellation**](docs/errors.md) — `ErrorCode`, `Error`, `Result<T>`, `AgentSession::send()` with `std::stop_token`, retry classification, credential redaction, migration from `prompt()`.
+- [**Providers & Model Routing**](docs/routing.md) — `ProviderRegistry`, `ModelInfo`, `ModelRouter` policies, `RoutedChatModel` with controlled fallback.
+- [**Resource Probe**](docs/resource-probe.md) — RAM/CPU/GPU facts on request and a rough local-model fit assessment.
+- [**Tool Safety**](docs/tool-safety.md) — tool permissions, the application's `ToolPolicy`, the execution pipeline, confirmation bound to the exact call, migration of existing tools. Not an OS sandbox.
+- [**Coding Module**](docs/coding-module.md) — the optional coding workflow (standard agents, orchestrator) and its boundary with the generic core.
+- [**Context Management**](docs/context.md) — request context selection, token budget, `ContextBuilder`, the token estimator and its limits.
+- [**Conversation Persistence**](docs/persistence.md) — `IConversationStore`, `JsonFileConversationStore`, the file format, save/restore with `AgentSession`.
+- [**Local Inference**](docs/local-inference.md) — Ollama and llama.cpp through their OpenAI-compatible APIs, credential-free endpoints, HTTP-only builds, memory guidance.
+- [**Writing a Custom Provider**](docs/custom-provider.md) — Step-by-step guide for backends without an OpenAI-compatible API.
 
 ---
 
@@ -171,7 +180,7 @@ target_link_libraries(my_agent PRIVATE arn::core)
   - GCC 13+
   - Clang 17+
 - CMake 3.20 or newer
-- OpenSSL (required for HTTPS / TLS communication)
+- OpenSSL, for HTTPS. It is needed by default; configure with `-DARN_CORE_WITH_TLS=OFF` for an HTTP-only build without OpenSSL (local endpoints only, see [docs/local-inference.md](docs/local-inference.md)).
 
 ### Windows (MSVC)
 
@@ -189,7 +198,55 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-All 6 unit tests run 100% offline using local loopback HTTP mock servers and dummy providers. No external network access or API keys are required.
+All 32 test executables run offline using local loopback HTTP mock servers and dummy providers. The optional `-DARN_CORE_BUILD_INTEGRATION_TESTS=ON` adds one test that needs a running local Ollama or llama.cpp server; it is skipped unless configured (see [docs/local-inference.md](docs/local-inference.md#8-optional-integration-test)). No external network access or API keys are required (configuring the project fetches nlohmann_json and cpp-httplib unless they are already available).
+
+### Ubuntu (24.04) from scratch
+
+```bash
+sudo apt-get install -y build-essential cmake git libssl-dev   # GCC 13, CMake 3.28
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DARN_CORE_BUILD_BENCHMARKS=ON
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/bench/arn_core_bench
+```
+
+### Sanitizers (optional, off by default)
+
+`ARN_CORE_SANITIZERS` instruments ARN Core's own library, tests and benchmark. Use a separate build directory for each sanitizer set. Unsupported combinations stop at configure time with an explanation.
+
+| Compiler | Supported values |
+|---|---|
+| GCC / Clang | `address;undefined` or `thread` (address and thread cannot be combined) |
+| MSVC (cl.exe) | `address` only |
+| clang-cl | not configured |
+
+```bash
+# Linux, GCC or Clang
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DARN_CORE_SANITIZERS="address;undefined"
+cmake --build build-asan -j && ctest --test-dir build-asan --output-on-failure
+
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DARN_CORE_SANITIZERS=thread
+cmake --build build-tsan -j && ctest --test-dir build-tsan --output-on-failure
+```
+
+GCC 13's ThreadSanitizer aborts at startup with `FATAL: ThreadSanitizer: unexpected memory mapping` on kernels with `vm.mmap_rnd_bits=32`. Recent Ubuntu and WSL2 kernels use that value. The cause is the environment, not the tests. Run the tests with address randomization disabled for that process tree:
+
+```bash
+setarch "$(uname -m)" -R ctest --test-dir build-tsan --output-on-failure
+```
+
+Inside Docker, the default seccomp profile blocks this `personality()` call. The verification run used a container started with `--security-opt seccomp=unconfined` for the TSan tests only. ASan/LSan runs used `--cap-add SYS_PTRACE`.
+
+```cmd
+:: Windows, MSVC AddressSanitizer (the ASan runtime DLL is deployed next to the tests)
+cmake -S . -B build-asan -DARN_CORE_SANITIZERS=address
+cmake --build build-asan --config RelWithDebInfo
+ctest --test-dir build-asan -C RelWithDebInfo --output-on-failure
+```
+
+### Memory benchmark (optional)
+
+`-DARN_CORE_BUILD_BENCHMARKS=ON` builds `arn_core_bench`, which is not part of CTest. See [bench/README.md](bench/README.md) for the scenarios and measured results.
 
 ---
 

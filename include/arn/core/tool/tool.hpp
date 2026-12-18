@@ -8,12 +8,15 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include <nlohmann/json.hpp>
 #include "arn/core/confirmation/confirmation_request.hpp"
+#include "arn/core/tool/tool_permissions.hpp"
 
 namespace arn::core {
 
@@ -26,7 +29,13 @@ struct ToolDefinition {
     /// Human and LLM readable summary of the tool's purpose and usage.
     std::string description;
     /// JSON Schema object describing expected invocation parameters and types.
+    /// Arguments are validated against it before the tool runs (see
+    /// tool_schema.hpp for the supported keywords).
     nlohmann::json parameter_schema;
+    /// The kinds of effects the tool has (Stage 5), declared by the tool's
+    /// author. Unset: undeclared; ToolPolicy::undeclared decides (denied by
+    /// default, allowed in compatibility mode). Not sent to models.
+    std::optional<ToolPermissions> permissions;
 };
 
 /**
@@ -40,6 +49,23 @@ struct ToolContext {
     const std::atomic_bool* cancel_requested{nullptr};
     /// Confirmation callback function, or empty function if confirmation is not configured.
     ConfirmationFn confirm;
+    /**
+     * Stop token of the running AgentSession::send() call. Long-running tools
+     * can check `stop_token.stop_requested()` or register a
+     * `std::stop_callback` to abort promptly. Empty (never stops) when the tool
+     * runs through the older prompt() API; check `cancel_requested` there.
+     */
+    std::stop_token stop_token;
+    /// ID of the model's tool call being executed (Stage 5); may be empty for
+    /// providers that do not assign IDs.
+    std::string_view call_id;
+    /// The permissions the policy granted for this call (Stage 5): the tool's
+    /// effective permissions. Informational; it does not restrict what the code can do.
+    ToolPermissions permissions;
+    /// True when the user approved this exact call (name and arguments) before
+    /// it started (Stage 5). A confirmation request the tool makes for the same
+    /// name and arguments is then answered "yes" without asking again.
+    bool confirmed{false};
 };
 
 /**

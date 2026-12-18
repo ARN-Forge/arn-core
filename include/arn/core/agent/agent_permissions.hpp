@@ -2,13 +2,32 @@
  * @brief Conservative policy metadata for a future runtime.
  */
 #pragma once
+#include "arn/core/tool/tool_permissions.hpp"
 #include <map>
 
 namespace arn::core {
-/// Policy outcome; ask_user is not an authorization until approval is obtained.
-enum class PermissionDecision { allow, deny, ask_user };
-/// Categories independent of provider-specific tool definitions.
+// PermissionDecision is defined in tool_permissions.hpp (shared with ToolPolicy).
+
+/// Coding-oriented operation classes used by AgentRuntime's tool bindings.
+/// Each maps onto the generic ToolPermission categories (tool_permissions_for());
+/// new, non-coding code should declare ToolPermissions directly.
 enum class OperationClass { read_file, write_file, delete_file, run_command, network, git_commit, git_push };
+
+/// Generic permissions implied by an operation class:
+/// read_file -> read; write_file, delete_file, git_commit -> write;
+/// run_command -> execute; network -> network; git_push -> network | external_effects.
+[[nodiscard]] constexpr ToolPermissions tool_permissions_for(OperationClass operation) noexcept {
+    switch (operation) {
+    case OperationClass::read_file: return ToolPermission::read;
+    case OperationClass::write_file:
+    case OperationClass::delete_file:
+    case OperationClass::git_commit: return ToolPermission::write;
+    case OperationClass::run_command: return ToolPermission::execute;
+    case OperationClass::network: return ToolPermission::network;
+    case OperationClass::git_push: return ToolPermission::network | ToolPermission::external_effects;
+    }
+    return ToolPermissions::from_bits(~ToolPermissions::known_bits); // unknown: always denied
+}
 
 /** @brief Value-owned policy configured by the trusted host, never by model instructions.
  * Unconfigured and unknown operations are denied. This type does not enforce policy
