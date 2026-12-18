@@ -1,5 +1,7 @@
 # Human-in-the-Loop Confirmations
 
+> **Stage 5:** confirmation is policy-driven. When the application's `ToolPolicy` says `ask_user` (by default: writes, execution, network access and external effects), ARN Core asks the handler before the tool runs. The request carries the exact arguments, the permissions, the call ID and a `stop_token`; the approval covers only that call. A decline is reported to the model as `confirmation_denied`, which is distinct from a tool failure. `ConfirmationGate::wait()` accepts a `stop_token`, and its `emit` callback now runs without the gate's lock. See [tool-safety.md](tool-safety.md#5-confirmation).
+
 Autonomous agents operating on the real world often execute actions with irreversible consequences: writing files, dropping database tables, making financial transactions, or invoking shell processes.
 
 ARN Core provides a decoupled confirmation subsystem that allows applications to intercept sensitive actions and demand user approval before execution proceeds.

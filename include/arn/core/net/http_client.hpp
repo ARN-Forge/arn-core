@@ -14,6 +14,11 @@
 
 #include <httplib.h>
 
+#include "arn/core/error.hpp"
+#include "arn/core/net/stream_limits.hpp"
+
+#include <optional>
+
 // arn-core passes its cancellation token to httplib as Request::interrupt, which
 // only its patched cpp-httplib 0.18.3 has (cmake/ArnCoreHttplib.cmake). Any
 // other httplib.h found first would also change the httplib::Request layout
@@ -46,7 +51,12 @@ using EventCallback = std::function<void(std::string_view event_data)>;
  * @brief Evaluates whether an HTTP result is transient and eligible for retry.
  *
  * Returns true for network transport errors (null response) and transient HTTP status codes
- * 429 and 5xx. A 429 body that clearly reports exhausted quota is terminal.
+ * 429 and 5xx. A 429 body that clearly reports exhausted quota is terminal, and so is
+ * httplib::Error::Canceled: the request was deliberately aborted (cancellation or a
+ * StreamLimits bound), so repeating it cannot help.
+ *
+ * Implemented with classify_http_status() and transport_error(), so the retry
+ * decision and the ErrorCode reported to the caller always agree.
  *
  * @param response httplib::Result returned from a request.
  * @param error_body Optional provider error body used for quota classification.
@@ -54,6 +64,19 @@ using EventCallback = std::function<void(std::string_view event_data)>;
  */
 [[nodiscard]] bool should_retry(const httplib::Result& response,
                                 std::string_view error_body = {});
+
+/**
+ * @brief Classifies a transport-level failure (no HTTP response).
+ *
+ * Canceled -> ErrorCode::canceled (never retried); ConnectionTimeout ->
+ * ErrorCode::timeout; every other transport error (connection refused or
+ * reset, DNS, TLS, read or write failure, including a read timeout) ->
+ * ErrorCode::network. The message is "Network request failed: <reason>".
+ */
+[[nodiscard]] Error transport_error(httplib::Error error);
+
+/// The Retry-After header of @p response in seconds (0-60), when present and numeric.
+[[nodiscard]] std::optional<std::chrono::milliseconds> retry_after(const httplib::Result& response);
 
 /**
  * @brief Computes the backoff duration before the next retry attempt.
@@ -169,6 +192,43 @@ httplib::Result stream_post(httplib::Client& client, const std::string& path,
                             const httplib::Headers& headers, const std::string& body,
                             const EventCallback& on_event,
                             std::string& error_body, bool& received_event,
+                            const std::atomic_bool* cancel_requested = nullptr);
+
+/**
+ * @brief stream_post with explicit memory bounds.
+ *
+ * Same as the overload above (which uses default StreamLimits), plus:
+ * - a non-2xx body is truncated to @c limits.max_error_body_bytes;
+ * - an incomplete SSE event larger than @c limits.max_sse_event_bytes, or a JSON
+ *   success body larger than @c limits.max_json_body_bytes, aborts the request.
+ *   The result then fails with httplib::Error::Canceled (never retried) and
+ *   @p limit_error, if given, receives a human-readable explanation.
+ * @param limits Memory bounds for this request.
+ * @param limit_error Optional output; set only when a limit aborted the request.
+ */
+httplib::Result stream_post(httplib::Client& client, const std::string& path,
+                            const httplib::Headers& headers, const std::string& body,
+                            const EventCallback& on_event,
+                            std::string& error_body, bool& received_event,
+                            const std::atomic_bool* cancel_requested,
+                            const StreamLimits& limits, std::string* limit_error);
+
+/**
+ * @brief Performs a GET request whose response body is read with a size bound.
+ *
+ * The body is delivered in @p body (the returned response's own body stays
+ * empty). A 2xx body larger than @p max_body_bytes aborts the request: the
+ * result fails with httplib::Error::Canceled (never retried) and
+ * @p limit_error, if given, explains why. A non-2xx body is truncated to
+ * @p max_error_body_bytes and the status is still reported.
+ * @param body Output; cleared first, so it is safe to call again on retry.
+ * @param cancel_requested Optional cancellation token, passed to httplib as
+ *        Request::interrupt; it must outlive the call.
+ */
+httplib::Result get_bounded(httplib::Client& client, const std::string& path,
+                            const httplib::Headers& headers, std::string& body,
+                            std::size_t max_body_bytes, std::size_t max_error_body_bytes,
+                            std::string* limit_error,
                             const std::atomic_bool* cancel_requested = nullptr);
 
 } // namespace arn::core::net

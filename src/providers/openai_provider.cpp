@@ -9,21 +9,13 @@
 #include <exception>
 #include <stdexcept>
 #include <charconv>
+#include <optional>
 #include <ranges>
 #include <utility>
 
 namespace arn::core {
 
 namespace {
-std::string redact_key(std::string message, std::string_view key) {
-    if (key.empty()) return message;
-    std::size_t pos = 0;
-    while ((pos = message.find(key, pos)) != std::string::npos) {
-        message.replace(pos, key.size(), "[redacted]");
-        pos += 10;
-    }
-    return message;
-}
 
 bool invalid_model_message(std::string_view message) {
     const auto lower = detail::lower_ascii(std::string(message));
@@ -71,18 +63,49 @@ bool invalid_model_response(std::string_view body) {
            invalid_model_message(message->get_ref<const std::string&>());
 }
 
-ApiResult provider_http_error(int status, const std::string& body,
-                              const std::string& provider_name, ProviderType provider_type,
-                              std::string_view api_key) {
-    auto error = detail::parse_error(status, provider_name, body);
+// A key is required unless the configuration explicitly allows credential-free
+// operation. The check runs before any request, so a missing key is never
+// "fixed" by silently sending an unauthenticated request to a cloud endpoint.
+std::optional<Error> missing_key_error(const OpenAiProviderConfig& config,
+                                       const std::string& api_key) {
+    if (api_key.empty() && config.api_key_required)
+        return detail::provider_failure(ErrorCode::authentication,
+                                        config.provider_name + " requires an API key; none is set.",
+                                        config.provider_name);
+    return std::nullopt;
+}
+
+// Authorization only when a key is set, plus the configured custom headers.
+httplib::Headers request_headers(const OpenAiProviderConfig& config, const std::string& api_key) {
+    httplib::Headers headers;
+    if (!api_key.empty())
+        headers.emplace("Authorization", "Bearer " + api_key);
+    for (const auto& [header_name, header_value] : config.custom_headers) {
+        if (!header_value.empty())
+            headers.emplace(header_name, header_value);
+    }
+    return headers;
+}
+
+Error provider_http_error(int status, const std::string& body,
+                          const std::string& provider_name, ProviderType provider_type,
+                          std::string_view api_key,
+                          std::optional<std::chrono::milliseconds> retry_after) {
+    auto error = detail::http_failure(status, body, provider_name, api_key, retry_after);
     if (provider_type == ProviderType::omniroute && status == 400 && invalid_model_response(body)) {
         // Catalog discovery is not an entitlement check. Treat model IDs as opaque:
         // kiro/ and kr/ are independent namespaces, with no local routing/allowlist.
         error.message = "Model unavailable for the current OmniRoute account/session. "
                         "Use /models to select another model.\n" + error.message;
     }
-    error.message = redact_key(std::move(error.message), api_key);
     return error;
+}
+
+// "Network request failed: ..." with the provider recorded.
+Error network_failure(httplib::Error error, const std::string& provider_name) {
+    auto result = net::transport_error(error);
+    result.provider = provider_name;
+    return result;
 }
 
 } // namespace
@@ -179,6 +202,10 @@ void OpenAiCompatibleProvider::init_client() {
         auto [endpoint, prefix] = parse_base_url(config_.endpoint, config_.api_path_prefix);
         config_.endpoint = std::move(endpoint);
         config_.api_path_prefix = std::move(prefix);
+        if (auto tls_error = detail::https_unavailable_error(config_.endpoint); !tls_error.empty()) {
+            configuration_error_ = std::move(tls_error);
+            return;
+        }
         client_ = std::make_unique<httplib::Client>(config_.endpoint);
         if (!client_->is_valid()) throw std::invalid_argument("Invalid API endpoint.");
         client_->set_connection_timeout(10, 0);
@@ -215,35 +242,45 @@ ModelCapabilities OpenAiCompatibleProvider::model_capabilities(std::string_view 
 
 ApiResult OpenAiCompatibleProvider::list_models(const std::string& api_key,
                                                 const std::atomic_bool* cancel_requested) {
+    const auto& provider = config_.provider_name;
     if (cancel_requested && cancel_requested->load())
-        return {false, "Request cancelled.", {}, true};
+        return detail::api_failure(detail::canceled_error(provider));
     if (!client_)
-        return {false, configuration_error_.empty() ? "Client not initialized." : configuration_error_};
+        return detail::api_failure(detail::provider_failure(
+            ErrorCode::invalid_configuration,
+            configuration_error_.empty() ? "Client not initialized." : configuration_error_, provider));
     client_->set_connection_timeout(10, 0);
     client_->set_read_timeout(30, 0);
 
-    httplib::Headers headers = {
-        {"Authorization", "Bearer " + api_key}
-    };
-    for (const auto& [header_name, header_value] : config_.custom_headers) {
-        if (!header_value.empty()) {
-            headers.emplace(header_name, header_value);
-        }
-    }
+    if (auto missing = missing_key_error(config_, api_key))
+        return detail::api_failure(std::move(*missing));
+    const auto headers = request_headers(config_, api_key);
 
     const std::string models_path = detail::join_api_path(config_.api_path_prefix, "/models");
+    std::string body;
+    std::string limit_error;
     const auto response = net::execute_with_retry(
-        [&] { return client_->Get(models_path.c_str(), headers); },
+        [&] {
+            return net::get_bounded(*client_, models_path, headers, body,
+                                    stream_limits_.max_model_list_bytes,
+                                    stream_limits_.max_error_body_bytes, &limit_error,
+                                    cancel_requested);
+        },
         cancel_requested);
     if (cancel_requested && cancel_requested->load())
-        return {false, "Request cancelled.", {}, true};
+        return detail::api_failure(detail::canceled_error(provider));
+    if (!limit_error.empty())
+        return detail::api_failure(detail::provider_failure(
+            ErrorCode::resource_exhausted, provider + " model list rejected: " + limit_error + ".",
+            provider));
     if (!response)
-        return {false, "Network request failed: " + httplib::to_string(response.error())};
+        return detail::api_failure(network_failure(response.error(), provider));
     if (response->status < 200 || response->status >= 300) {
-        return provider_http_error(response->status, response->body, config_.provider_name, type(), api_key);
+        return detail::api_failure(provider_http_error(response->status, body, provider, type(),
+                                                       api_key, net::retry_after(response)));
     }
     try {
-        auto entries = detail::parse_openrouter_model_catalog(response->body);
+        auto entries = detail::parse_openrouter_model_catalog(body);
         std::vector<std::string> models;
         models.reserve(entries.size());
         model_capabilities_.clear();
@@ -253,206 +290,105 @@ ApiResult OpenAiCompatibleProvider::list_models(const std::string& api_key,
         }
         return {true, config_.provider_name + " key verified.", std::move(models)};
     } catch (const std::exception& exception) {
-        return {false, "Could not read the model list: " + std::string(exception.what())};
+        return detail::api_failure(detail::provider_failure(
+            ErrorCode::invalid_response, "Could not read the model list: " + std::string(exception.what()),
+            provider, api_key));
     }
 }
 
-void OpenAiCompatibleProvider::trim_history(std::size_t max_entries) {
-    const std::size_t keep_from = (!messages_.empty() && messages_.front().value("role", "") == "system") ? 1 : 0;
-    while (messages_.size() > max_entries) {
-        messages_.erase(messages_.begin() + static_cast<nlohmann::json::difference_type>(keep_from));
-    }
-}
-
-ModelTurn OpenAiCompatibleProvider::start_turn(
-    const std::string& api_key, const std::string& model,
-    const std::string& system_instruction, const std::string& user_prompt,
-    const ToolRegistry& tools,
-    const StreamCallbacks& callbacks,
-    const std::atomic_bool* cancel_requested) {
-
-    if (cancel_requested && cancel_requested->load())
-        return {.ok = false, .error_message = "Request cancelled.", .cancelled = true};
-
-    const auto caps = model_capabilities(model);
-    if (messages_.empty() && !system_instruction.empty()) {
-        if (caps.supports_system_instruction) {
-            messages_.push_back({{"role", "system"}, {"content", system_instruction}});
-        }
-    }
-    std::string prompt_text = user_prompt;
-    if (!caps.supports_system_instruction && !system_instruction.empty() && messages_.empty()) {
-        prompt_text = system_instruction + "\n\n" + user_prompt;
-    }
-    messages_.push_back({{"role", "user"}, {"content", std::move(prompt_text)}});
-    return execute_turn_request(api_key, model, tools, callbacks, cancel_requested);
-}
-
-ModelTurn OpenAiCompatibleProvider::continue_turn(
-    const std::string& api_key, const std::string& model,
-    const std::string& /*system_instruction*/,
-    const std::vector<ToolResponse>& tool_responses,
-    const ToolRegistry& tools,
-    const StreamCallbacks& callbacks,
-    const std::atomic_bool* cancel_requested) {
-
-    if (cancel_requested && cancel_requested->load())
-        return {.ok = false, .error_message = "Request cancelled.", .cancelled = true};
-
-    for (const auto& resp : tool_responses) {
-        std::string content_str = resp.result.is_string() ? resp.result.get<std::string>() : resp.result.dump();
-        messages_.push_back({
-            {"role", "tool"},
-            {"tool_call_id", resp.call_id},
-            {"content", std::move(content_str)}
-        });
-    }
-    return execute_turn_request(api_key, model, tools, callbacks, cancel_requested);
-}
-
-ModelTurn OpenAiCompatibleProvider::execute_turn_request(
-    const std::string& api_key, const std::string& model,
-    const ToolRegistry& tools,
-    const StreamCallbacks& callbacks,
-    const std::atomic_bool* cancel_requested) {
-
+Result<ChatResponse> OpenAiCompatibleProvider::complete(const ChatRequest& request,
+                                                        const GenerationSettings& generation,
+                                                        const StreamCallbacks& callbacks,
+                                                        const std::atomic_bool* cancel_requested) {
+    const auto& provider = config_.provider_name;
     if (!client_)
-        return {.ok = false, .error_message = configuration_error_.empty() ? "Client not initialized." : configuration_error_};
-    if (cancel_requested && cancel_requested->load())
-        return {.ok = false, .error_message = "Request cancelled.", .cancelled = true};
+        return fail(detail::provider_failure(
+            ErrorCode::invalid_configuration,
+            configuration_error_.empty() ? "Client not initialized." : configuration_error_, provider));
 
     client_->set_read_timeout(90, 0);
 
+    const std::string model(request.model);
     const auto caps = model_capabilities(model);
-    const auto payload = detail::build_openrouter_payload(model, messages_, tools, caps.supports_tools);
+    // Serialize once per logical request: every retry sends these exact bytes.
+    const std::string body =
+        detail::build_openrouter_payload(model,
+                                         detail::openai_messages(request.system_instruction, request.messages,
+                                                                 caps.supports_system_instruction),
+                                         request.tools, caps.supports_tools, generation, config_.stream)
+            .dump();
+    const std::string api_key(request.api_key);
 
     std::string text;
     nlohmann::json calls = nlohmann::json::array();
     std::string error_body;
     bool received_event = false;
     std::string stream_error;
+    std::string limit_error;
+    detail::ResponseMeta meta;
 
-    httplib::Headers headers = {
-        {"Authorization", "Bearer " + api_key}
-    };
-    for (const auto& [header_name, header_value] : config_.custom_headers) {
-        if (!header_value.empty()) {
-            headers.emplace(header_name, header_value);
-        }
-    }
+    auto headers = request_headers(config_, api_key);
+    if (!config_.stream)
+        headers.emplace("Accept", "application/json");
 
     const std::string chat_path = detail::join_api_path(config_.api_path_prefix, "/chat/completions");
 
     const auto response = net::execute_stream_with_retry(
         [&] {
             return net::stream_post(
-                *client_, chat_path.c_str(), headers,
-                payload.dump(),
+                *client_, chat_path.c_str(), headers, body,
                 [&](std::string_view event) {
-                    detail::parse_openrouter_stream_chunk(event, text, calls, callbacks.on_text, &stream_error);
+                    detail::parse_openrouter_stream_chunk(event, text, calls, callbacks.on_text,
+                                                          &stream_error, &meta);
                 },
-                error_body, received_event, cancel_requested);
+                error_body, received_event, cancel_requested, stream_limits_, &limit_error);
         },
         received_event, error_body, cancel_requested, callbacks.on_progress);
 
-    if (cancel_requested && cancel_requested->load(std::memory_order_relaxed)) {
-        return {.ok = false, .error_message = "Request cancelled.", .cancelled = true};
-    }
-    if (!response) {
-        return {.ok = false, .error_message = "Network request failed: " + httplib::to_string(response.error())};
-    }
-    if (response->status < 200 || response->status >= 300) {
-        const auto error = provider_http_error(response->status, error_body, config_.provider_name, type(), api_key);
-        return {.ok = false, .error_message = error.message};
-    }
+    if (cancel_requested && cancel_requested->load(std::memory_order_relaxed))
+        return fail(detail::canceled_error(provider));
+    if (!limit_error.empty())
+        return fail(detail::provider_failure(
+            ErrorCode::resource_exhausted, provider + " response rejected: " + limit_error + ".", provider));
+    if (!response)
+        return fail(network_failure(response.error(), provider));
+    if (response->status < 200 || response->status >= 300)
+        return fail(provider_http_error(response->status, error_body, provider, type(), api_key,
+                                        net::retry_after(response)));
 
     if (!stream_error.empty()) {
-        // Upstream errors sometimes echo credentials; never propagate this request's key.
-        stream_error = redact_key(std::move(stream_error), api_key);
-        return {.ok = false, .error_message = config_.provider_name + " stream error: " + stream_error};
+        // Upstream errors sometimes echo credentials; provider_failure() redacts this
+        // request's key. Reported mid-stream, so the cause is unknown: not retryable.
+        auto error = detail::provider_failure(ErrorCode::provider_error,
+                                              provider + " stream error: " + stream_error, provider, api_key);
+        error.retryable = false;
+        return fail(std::move(error));
     }
 
     try {
-        nlohmann::json valid_calls = nlohmann::json::array();
-        std::vector<ToolCall> tool_calls;
-        for (const auto& call : calls) {
-            if (!call.is_object())
-                continue;
-            std::string call_id = call.value("id", "");
-            std::string call_name;
-            if (call.contains("function") && call["function"].is_object()) {
-                call_name = call["function"].value("name", "");
-            }
-            if (call_name.empty()) {
-                continue;
-            }
-            std::string args_str;
-            if (call.contains("function") && call["function"].is_object()) {
-                if (call["function"].contains("arguments")) {
-                    if (call["function"]["arguments"].is_string()) {
-                        args_str = call["function"]["arguments"].get<std::string>();
-                    } else if (!call["function"]["arguments"].is_null()) {
-                        args_str = call["function"]["arguments"].dump();
-                    }
-                }
-            }
-
-            nlohmann::json arguments;
-            try {
-                arguments = nlohmann::json::parse(args_str);
-            } catch (const std::exception&) {
-                arguments = nlohmann::json::object();
-            }
-
-            valid_calls.push_back({
-                {"id", call_id},
-                {"type", call.value("type", "function")},
-                {"function", {
-                    {"name", call_name},
-                    {"arguments", args_str}
-                }}
-            });
-
-            tool_calls.push_back(ToolCall{
-                .id = std::move(call_id),
-                .name = std::move(call_name),
-                .arguments = std::move(arguments)
-            });
-        }
-
+        auto tool_calls = detail::tool_calls_from_openai(calls);
         if (text.empty() && tool_calls.empty()) {
-            return {.ok = false, .error_message = config_.provider_name +
-                " returned no supported assistant text or tool calls. The upstream response was empty or used an unsupported format."};
+            return fail(detail::provider_failure(
+                ErrorCode::invalid_response,
+                provider + " returned no supported assistant text or tool calls. The upstream "
+                           "response was empty or used an unsupported format.",
+                provider));
         }
-        nlohmann::json message = {
-            {"role", "assistant"},
-            {"content", text.empty() ? nlohmann::json(nullptr) : nlohmann::json(text)}
-        };
-        if (!valid_calls.empty())
-            message["tool_calls"] = std::move(valid_calls);
-        messages_.push_back(message);
-
-        return {
-            .ok = true,
-            .text = std::move(text),
-            .tool_calls = std::move(tool_calls)
-        };
+        ChatResponse result;
+        result.message = ChatMessage::assistant_message(std::move(text), std::move(tool_calls));
+        result.usage = meta.usage;
+        result.finish_reason = meta.finish_reason;
+        return result;
     } catch (const std::exception& exception) {
-        return {.ok = false, .error_message = "Could not read the API response: " + std::string(exception.what())};
+        return fail(detail::provider_failure(
+            ErrorCode::invalid_response, "Could not read the API response: " + std::string(exception.what()),
+            provider, api_key));
     }
 }
 
 void OpenAiCompatibleProvider::cancel_active_request() {
     if (client_)
         client_->stop();
-}
-
-void OpenAiCompatibleProvider::reset_session() {
-    messages_ = nlohmann::json::array();
-}
-
-std::size_t OpenAiCompatibleProvider::session_entries() const noexcept {
-    return messages_.size();
 }
 
 } // namespace arn::core

@@ -2,6 +2,7 @@
 #include "arn/core/provider/model_provider.hpp"
 #include "arn/core/provider/omniroute_provider.hpp"
 #include "arn/core/tool/tool_registry.hpp"
+#include "arn/core/version.hpp"
 #include "providers/provider_utils.hpp"
 
 #include <httplib.h>
@@ -133,7 +134,9 @@ int main() {
             provider.set_base_url("https://api.omniroute.ai");
             check(provider.config().endpoint == "https://api.omniroute.ai", "Domain endpoint");
             check(provider.config().api_path_prefix == "/v1", "Default fallback prefix");
-            check(provider.base_url() == "https://api.omniroute.ai/v1", "Domain base_url");
+            // An HTTP-only build (ARN_CORE_WITH_TLS=OFF) refuses https endpoints.
+            check(provider.base_url() == (arn::core::tls_supported() ? "https://api.omniroute.ai/v1" : ""),
+                  "Domain base_url");
 
             // parse_base_url directly
             auto [e1, p1] = arn::core::parse_base_url("http://127.0.0.1:8000", "/v1");

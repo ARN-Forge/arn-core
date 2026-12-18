@@ -52,7 +52,11 @@ if(NOT TARGET arn::httplib)
     endforeach()
 endif()
 
-find_dependency(OpenSSL)
+# Recorded at build time (ARN_CORE_WITH_TLS). HTTP-only builds need no OpenSSL.
+set(ARN_CORE_WITH_TLS @ARN_CORE_WITH_TLS@)
+if(ARN_CORE_WITH_TLS)
+    find_dependency(OpenSSL)
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/arn_coreTargets.cmake")
 

@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <random>
+#include <stop_token>
 #include <string>
 
 namespace arn::core {
@@ -28,7 +29,7 @@ namespace arn::core {
  */
 class ConfirmationGate {
     std::mutex mutex_;
-    std::condition_variable cv_;
+    std::condition_variable_any cv_;
     const std::string nonce_ =
         std::to_string(std::random_device{}()) + "-" + std::to_string(std::random_device{}());
     unsigned long long sequence_ = 0;
@@ -70,23 +71,32 @@ public:
     }
 
     /**
-     * @brief Emits a unique request token and blocks until answered, cancelled, or timed out.
-     * @tparam Emit Callable type taking `const std::string& token`.
+     * @brief Emits a unique request token and blocks until answered, cancelled,
+     *        stopped or timed out.
+     * @tparam Emit Callable type taking `const std::string& token`. It runs
+     *         without the gate's lock held, so it may call answer() directly.
      * @param emit Callback invoked immediately with the newly assigned token ID.
      * @param timeout Maximum duration to wait before timing out (default 120 seconds).
+     * @param stop Stops the wait (result false) when triggered, for example
+     *        ConfirmationRequest::stop_token of the running prompt.
      * @return True if the request was answered and approved within timeout; false otherwise.
      */
     template <class Emit>
-    bool wait(Emit emit, std::chrono::milliseconds timeout = std::chrono::seconds(120)) {
+    bool wait(Emit emit, std::chrono::milliseconds timeout = std::chrono::seconds(120),
+              std::stop_token stop = {}) {
         std::unique_lock lock(mutex_);
-        if (cancelled_)
+        if (cancelled_ || stop.stop_requested())
             return false;
-        pending_ = "change-" + nonce_ + "-" + std::to_string(++sequence_);
+        const std::string token = "confirm-" + nonce_ + "-" + std::to_string(++sequence_);
+        pending_ = token;
         answered_ = approved_ = false;
-        emit(pending_);
-        cv_.wait_for(lock, timeout, [&] { return answered_ || cancelled_; });
-        const bool result = answered_ && approved_ && !cancelled_;
-        pending_.clear();
+        lock.unlock();
+        emit(token);
+        lock.lock();
+        cv_.wait_for(lock, stop, timeout, [&] { return answered_ || cancelled_ || pending_ != token; });
+        const bool result = pending_ == token && answered_ && approved_ && !cancelled_ && !stop.stop_requested();
+        if (pending_ == token)
+            pending_.clear();
         return result;
     }
 };

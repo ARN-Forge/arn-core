@@ -34,22 +34,11 @@ private:
     std::map<std::string, AgentProfile, std::less<>> profiles_;
 };
 
-namespace standard_agents {
-
-inline constexpr std::string_view explorer_id = "explorer";
-inline constexpr std::string_view planner_id = "planner";
-inline constexpr std::string_view coder_id = "coder";
-inline constexpr std::string_view reviewer_id = "reviewer";
-
-[[nodiscard]] AgentProfile explorer();
-[[nodiscard]] AgentProfile planner();
-[[nodiscard]] AgentProfile coder();
-[[nodiscard]] AgentProfile reviewer();
-
-// Creates a fresh, independent registry containing exactly the four standard
-// profiles. No mutable process-global registry is used.
-[[nodiscard]] AgentRegistry make_registry();
-
-} // namespace standard_agents
-
 } // namespace arn::core
+
+// Compatibility: the coding profiles (standard_agents) moved to
+// arn/core/coding/standard_agents.hpp (Stage 5). Builds without the coding
+// module define ARN_CORE_CODING_WORKFLOW=0.
+#if !defined(ARN_CORE_CODING_WORKFLOW) || ARN_CORE_CODING_WORKFLOW
+#include "arn/core/coding/standard_agents.hpp"
+#endif

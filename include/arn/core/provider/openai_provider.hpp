@@ -14,6 +14,9 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include "arn/core/net/stream_limits.hpp"
+#include "arn/core/provider/chat_model_provider.hpp"
+#include "arn/core/provider/generation_settings.hpp"
 #include "arn/core/provider/model_provider.hpp"
 
 namespace httplib {
@@ -34,6 +37,14 @@ struct OpenAiProviderConfig {
     std::string provider_name{"OpenAI"};
     /// Extra headers sent on every request (e.g. HTTP-Referer, X-Title).
     std::map<std::string, std::string> custom_headers;
+    /// When true (the default), an empty API key is an error and no request is
+    /// sent. Set to false only for endpoints that need no credentials, such as a
+    /// local inference server; an empty key then sends no Authorization header,
+    /// while a non-empty key is still sent as a Bearer token.
+    bool api_key_required{true};
+    /// Request a streamed (SSE) response. When false, the request asks for a
+    /// single JSON response (`"stream": false`).
+    bool stream{true};
 };
 
 /**
@@ -49,10 +60,12 @@ parse_base_url(std::string_view url, std::string_view default_prefix = "/v1");
 /**
  * @brief Base implementation for providers exposing an OpenAI-compatible HTTP API.
  *
- * Implements standard model discovery (GET /models), chat completions (POST /chat/completions),
- * SSE token streaming, function/tool calling schema, and multi-turn conversation tracking.
+ * Implements standard model discovery (GET /models) and stateless chat
+ * completions (POST /chat/completions) with SSE streaming and tool calling.
+ * The conversation is passed in every request (IChatModel::chat); the older
+ * start_turn/continue_turn API comes from ChatModelProvider.
  */
-class OpenAiCompatibleProvider : public IModelProvider {
+class OpenAiCompatibleProvider : public ChatModelProvider {
 public:
     explicit OpenAiCompatibleProvider(OpenAiProviderConfig config);
     ~OpenAiCompatibleProvider() override;
@@ -66,27 +79,12 @@ public:
     list_models(const std::string& api_key,
                 const std::atomic_bool* cancel_requested = nullptr) override;
 
-    [[nodiscard]] ModelTurn
-    start_turn(const std::string& api_key, const std::string& model,
-               const std::string& system_instruction, const std::string& user_prompt,
-               const ToolRegistry& tools,
-               const StreamCallbacks& callbacks = {},
-               const std::atomic_bool* cancel_requested = nullptr) override;
-
-    [[nodiscard]] ModelTurn
-    continue_turn(const std::string& api_key, const std::string& model,
-                  const std::string& system_instruction,
-                  const std::vector<ToolResponse>& tool_responses,
-                  const ToolRegistry& tools,
-                  const StreamCallbacks& callbacks = {},
-                  const std::atomic_bool* cancel_requested = nullptr) override;
-
-    void trim_history(std::size_t max_entries) override;
     void cancel_active_request() override;
-    void reset_session() override;
-    [[nodiscard]] std::size_t session_entries() const noexcept override;
 
     [[nodiscard]] ModelCapabilities model_capabilities(std::string_view model) const override;
+
+    /// Mirrors OpenAiProviderConfig::api_key_required.
+    [[nodiscard]] bool requires_api_key() const noexcept override { return config_.api_key_required; }
 
     /**
      * @brief Updates the provider's base URL and reinitializes the HTTP client.
@@ -102,20 +100,25 @@ public:
     void set_provider_config(OpenAiProviderConfig config);
     [[nodiscard]] const OpenAiProviderConfig& provider_config() const noexcept { return config_; }
 
+    /// Memory bounds for streamed responses (see net::StreamLimits).
+    void set_stream_limits(const net::StreamLimits& limits) noexcept { stream_limits_ = limits; }
+    [[nodiscard]] const net::StreamLimits& stream_limits() const noexcept { return stream_limits_; }
+
+    // set_generation_settings() / generation_settings(): see ChatModelProvider.
+
 protected:
     void init_client();
 
-    [[nodiscard]] ModelTurn
-    execute_turn_request(const std::string& api_key, const std::string& model,
-                         const ToolRegistry& tools,
-                         const StreamCallbacks& callbacks,
-                         const std::atomic_bool* cancel_requested);
+    [[nodiscard]] Result<ChatResponse> complete(const ChatRequest& request,
+                                                const GenerationSettings& generation,
+                                                const StreamCallbacks& callbacks,
+                                                const std::atomic_bool* cancel) override;
 
     std::string configuration_error_;
     OpenAiProviderConfig config_;
     std::unique_ptr<httplib::Client> client_;
-    nlohmann::json messages_ = nlohmann::json::array();
     std::map<std::string, ModelCapabilities, std::less<>> model_capabilities_;
+    net::StreamLimits stream_limits_;
 };
 
 } // namespace arn::core

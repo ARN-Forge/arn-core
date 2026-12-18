@@ -7,13 +7,17 @@
 
 #include <atomic>
 #include <functional>
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 #include "arn/core/confirmation/confirmation_request.hpp"
+#include "arn/core/error.hpp"
+#include "arn/core/model/chat_model.hpp"
 #include "arn/core/tool/tool_registry.hpp"
 
 namespace arn::core {
@@ -84,34 +88,15 @@ struct ApiResult {
     std::vector<std::string> models;
     /// True if the operation was aborted due to cancellation.
     bool cancelled{false};
+    /// Set when ok is false: the classified failure (`message` repeats its text).
+    /// Built-in providers and AgentSession always set it; custom providers may not.
+    std::optional<Error> error;
 };
 
-/// Callback receiving streaming incremental text tokens as they arrive from the model.
-using TextStreamCallback = std::function<void(std::string_view text_delta)>;
-/// Callback receiving status updates, retry notifications, and tool execution notices.
-using ProgressCallback = std::function<void(std::string_view progress_message)>;
+// TextStreamCallback, ProgressCallback, StreamCallbacks and ToolCall are
+// defined in arn/core/model/chat_model.hpp (included above).
 
-/**
- * @brief Grouping of streaming event callbacks.
- */
-struct StreamCallbacks {
-    /// Incremental token delivery callback.
-    TextStreamCallback on_text;
-    /// Status and progress notification callback.
-    ProgressCallback on_progress;
-};
-
-/**
- * @brief Represents a tool invocation request emitted by the model.
- */
-struct ToolCall {
-    /// Provider-assigned call ID (used to match tool responses in continue_turn).
-    std::string id;
-    /// Name of the requested tool in ToolRegistry.
-    std::string name;
-    /// Structured argument payload provided by the model.
-    nlohmann::json arguments;
-};
+class ChatModelProvider;
 
 /**
  * @brief Response from executing a tool, sent back to the model.
@@ -139,6 +124,11 @@ struct ModelTurn {
     std::string error_message;
     /// True if the turn was cancelled by the user.
     bool cancelled{false};
+    /// Set when ok is false: the classified failure (`error_message` repeats its
+    /// text). Built-in providers always set it; custom providers may leave it
+    /// empty, in which case AgentSession classifies the failure as provider_error
+    /// (or canceled when `cancelled` is true).
+    std::optional<Error> error;
 };
 
 /**
@@ -151,6 +141,10 @@ struct ModelCapabilities {
     bool supports_streaming{true};
     /// Whether the model supports an explicit system instruction / developer prompt.
     bool supports_system_instruction{true};
+    /// Context window in tokens (input + output) when the provider's catalog
+    /// reports it (OpenRouter `context_length`); unset when unknown. Used by
+    /// AgentSession's context budget when ContextConfig::max_context_tokens is unset.
+    std::optional<std::size_t> context_window;
 };
 
 /**
@@ -184,6 +178,26 @@ public:
     [[nodiscard]] virtual ModelCapabilities model_capabilities(std::string_view /*model*/) const {
         return ModelCapabilities{};
     }
+
+    /**
+     * @brief Whether requests to this provider need a non-empty API key.
+     *
+     * Defaults to true, which keeps every cloud provider strict: AgentSession and
+     * AgentRuntime refuse to run with an empty key. A provider returns false only
+     * when its configuration explicitly allows credential-free operation, for
+     * example LocalInferenceProvider for a local Ollama or llama.cpp server.
+     */
+    [[nodiscard]] virtual bool requires_api_key() const noexcept { return true; }
+
+    /**
+     * @brief The stateless model behind this provider, if it has one.
+     *
+     * Built-in providers derive from ChatModelProvider and return themselves:
+     * AgentSession then owns the conversation history and sends complete
+     * requests. Providers that only implement this (older, stateful)
+     * interface return nullptr (the default) and keep their own history.
+     */
+    [[nodiscard]] virtual ChatModelProvider* chat_model_provider() noexcept { return nullptr; }
 
     /**
      * @brief Queries the provider endpoint to list available models and validate credentials.

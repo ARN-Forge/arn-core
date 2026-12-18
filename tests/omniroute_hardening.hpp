@@ -1,6 +1,7 @@
 #pragma once
 
 #include <arn/core/provider/openrouter_provider.hpp>
+#include <arn/core/version.hpp>
 
 #include <cstdlib>
 #include <map>
@@ -121,7 +122,9 @@ void run_omniroute_hardening_tests() {
     ScopedOmniEnvironment::set("OMNIROUTE_BASE_URL", "http://legacy.example:9090/v1");
     check(OmniRouteProvider{}.base_url() == "http://legacy.example:9090/v1", "Legacy override remains supported");
     ScopedOmniEnvironment::set("ARN_OMNIROUTE_BASE_URL", "  https://route.example:8443/api/v2/  ");
-    check(OmniRouteProvider{}.base_url() == "https://route.example:8443/api/v2", "Primary override wins and is normalized");
+    // An HTTP-only build (ARN_CORE_WITH_TLS=OFF) refuses https endpoints.
+    check(OmniRouteProvider{}.base_url() == (tls_supported() ? "https://route.example:8443/api/v2" : ""),
+          "Primary override wins and is normalized");
     ScopedOmniEnvironment::set("ARN_OMNIROUTE_BASE_URL", "");
     check(OmniRouteProvider{}.base_url() == "http://legacy.example:9090/v1", "Empty primary override permits legacy value");
     ScopedOmniEnvironment::set("OMNIROUTE_BASE_URL", nullptr);

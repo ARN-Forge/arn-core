@@ -114,7 +114,21 @@ function(arn_core_add_httplib)
     endforeach()
 
     find_package(Threads REQUIRED)
-    find_package(OpenSSL REQUIRED)
+    if (ARN_CORE_WITH_TLS)
+        find_package(OpenSSL)
+        if (NOT OPENSSL_FOUND)
+            message(FATAL_ERROR
+                "arn-core: OpenSSL was not found, but ARN_CORE_WITH_TLS=ON needs it for HTTPS. "
+                "Install the OpenSSL development package (for example libssl-dev) or point "
+                "OPENSSL_ROOT_DIR at an OpenSSL installation. For an HTTP-only build that can "
+                "only reach plain http:// endpoints (for example a local Ollama or llama.cpp "
+                "server), configure with -DARN_CORE_WITH_TLS=OFF.")
+        endif()
+        message(STATUS "arn-core: HTTPS support enabled (OpenSSL ${OPENSSL_VERSION})")
+    else()
+        message(STATUS "arn-core: HTTPS support disabled (ARN_CORE_WITH_TLS=OFF); "
+                       "only http:// endpoints can be used")
+    endif()
 
     include(FetchContent)
     # A name of its own, so a parent project's `cpp_httplib` declaration can
@@ -142,14 +156,20 @@ function(arn_core_add_httplib)
         $<BUILD_INTERFACE:${_include_dir}>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/arn/core/third_party/cpp-httplib>
     )
-    target_compile_definitions(arn_core_httplib INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+    # CPPHTTPLIB_OPENSSL_SUPPORT changes httplib::Request's layout, so it is an
+    # INTERFACE definition: every consumer compiles with the same setting.
     target_link_libraries(arn_core_httplib INTERFACE
         Threads::Threads
-        OpenSSL::SSL
-        OpenSSL::Crypto
         $<$<PLATFORM_ID:Windows>:ws2_32>
-        $<$<PLATFORM_ID:Windows>:crypt32>
     )
+    if (ARN_CORE_WITH_TLS)
+        target_compile_definitions(arn_core_httplib INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+        target_link_libraries(arn_core_httplib INTERFACE
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            $<$<PLATFORM_ID:Windows>:crypt32>
+        )
+    endif()
     add_library(arn::httplib ALIAS arn_core_httplib)
     add_library(httplib::httplib ALIAS arn_core_httplib)
 

@@ -169,3 +169,33 @@ session.cancel_active_request();
 ```
 
 Inside the provider implementation, `cancel_active_request()` calls `client_->stop()` on the underlying `httplib::Client`, immediately terminating pending TCP socket reads or writes.
+
+**Recommended: `std::stop_token`.** `AgentSession::send(text, callbacks, stop_token)` and `AgentRuntime::execute(..., stop_token)` cancel promptly on every platform: a stop request sets the flag and calls `cancel_active_request()`. They report `ErrorCode::canceled`; see [errors.md](errors.md#4-cancellation).
+
+**Flag versus `cancel_active_request()`.** The cancel flag is checked before and after every socket wait, so it takes effect at the next received chunk. On Linux and macOS a read on a silent connection is a single wait. Only `cancel_active_request()` wakes it; with the flag alone, it ends when data arrives or the read timeout (90 s) expires. Windows waits are sliced into 50 ms steps, so there the flag alone also ends a silent wait. For prompt cancellation on every platform, set the flag and call `cancel_active_request()`; `AgentSession::cancel_active_request()` does both. See `third_party/cpp-httplib/README.md`.
+
+---
+
+## 6. Response Size Limits (`net::StreamLimits`)
+
+Every provider request is bounded by `net::StreamLimits` (`include/arn/core/net/stream_limits.hpp`). Each built-in provider exposes the limits through `set_stream_limits()` and `stream_limits()`.
+
+| Field | Default | Applies to | When exceeded |
+|---|---|---|---|
+| `max_sse_event_bytes` | 8 MiB | one buffered, not yet terminated SSE event | request aborted, `"<Provider> response rejected: ..."`, not retried |
+| `max_json_body_bytes` | 16 MiB | a non-streamed `application/json` success body | request aborted, same error, not retried |
+| `max_error_body_bytes` | 64 KiB | a non-2xx body kept for diagnostics | truncated; the HTTP status is still reported |
+| `max_model_list_bytes` | 16 MiB | the `list_models()` catalog response | `"<Provider> model list rejected: ..."`, not retried |
+
+A request aborted on purpose (cancellation or a limit) ends with `httplib::Error::Canceled`, which `net::should_retry()` treats as final.
+
+### Known gaps
+
+These paths are still unbounded or only partly bounded. They need API changes planned for later stages.
+
+- **Total size of one streamed answer.** Each SSE event is bounded, but a stream of many small events still grows the accumulated text and tool-call arguments. In practice the model's own output-token limit is the bound. A per-response cap belongs with the error model and generation parameters (roadmap Stages 2 and 3).
+- **Tool output size.** `ToolResult` has no size cap. The result is copied once into history (`continue_turn` takes the responses by `const&`) and is part of every later request until it is trimmed. Tool output caps are planned for Stage 5.
+- **Request body copy.** Each attempt copies the serialized body into `httplib::Request::body`. Avoiding that needs cpp-httplib's content-provider upload path, which is part of the transport work.
+- **Invalid UTF-8 in history.** Content such as binary tool output makes nlohmann's `dump()` throw `type_error.316`. The history is kept intact, but the exception escapes `AgentSession::prompt()` (`AgentRuntime` catches it). This behavior is unchanged from before Stage 0.
+- **Model catalog parsing.** The catalog body is bounded at 16 MiB, but it is parsed into a full JSON DOM, which needs several times the body size for a moment.
+- **Linux request latency (TCP_NODELAY).** cpp-httplib defaults to `CPPHTTPLIB_TCP_NODELAY=false`. On Linux this measurably adds about 86 ms to each loopback request, from Nagle's algorithm interacting with delayed ACKs. In Release builds on GCC 13 / Ubuntu 24.04, defining `CPPHTTPLIB_TCP_NODELAY=true` reduced `arn_core_bench soak_100` (200 requests) from 17.39 s to 0.13 s and `arn_core_history_trim_test` from 11.7 s to 0.04 s. The experiment flipped the default for both the mock server and the client, so the client-side share against real providers (over TLS) is not yet measured. Windows is not affected in the same way: `soak_100` took 0.16 s there. The proposed fix is to call `set_tcp_nodelay(true)` on provider clients; it is deferred to the transport work.
